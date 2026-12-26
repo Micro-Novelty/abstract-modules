@@ -1450,6 +1450,16 @@ async def agent_test(task='classification', x=None, y=None, titles=None, rules=N
         predict_manager=main_prediction
     )
 
+    # pair config
+    PEER_KEY_AB = "peer-for-node-a-and-b"
+    key_ab = PEER_KEY_AB.encode("utf-8")
+    agent1.peer_configure("node-a", {"node-b": key_ab},
+        peer_addresses={("127.0.0.1", 5655): "node-b"}, rule_peers={"node-b"})
+    agent2.peer_configure("node-b", {"node-a": key_ab},
+        peer_addresses={("127.0.0.1", 5656): "node-a"}, rule_peers={"node-a"})
+
+
+
     try:
         # Start both agents
         print("\n🚀 Starting Agent 1...")
