@@ -11,6 +11,19 @@ save kaggle.json to ~/.kaggle/). Alternative: download diabetes.csv manually
 and set CSV_PATH below.
 """
 
+"""
+MLP classification with scikit-learn on a real Kaggle dataset:
+Pima Indians Diabetes Database (768 rows, 8 features, binary target "Outcome")
+https://www.kaggle.com/datasets/uciml/pima-indians-diabetes-database
+
+Install:
+    pip install scikit-learn pandas joblib kagglehub
+
+Kaggle API credentials are needed once (kaggle.com > Settings > API > Create New Token,
+save kaggle.json to ~/.kaggle/). Alternative: download diabetes.csv manually
+and set CSV_PATH below.
+"""
+
 import os
 import numpy as np
 import pandas as pd
@@ -50,7 +63,7 @@ from sklearn.model_selection import RandomizedSearchCV
 from sklearn.linear_model import LogisticRegression, Ridge, RidgeCV
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import RandomizedSearchCV
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import IsolationForest, RandomForestClassifier
 from sklearn.inspection import permutation_importance
 from dataclasses import field
 from sklearn.utils.class_weight import compute_class_weight
@@ -65,14 +78,15 @@ from AbstractIntegratedModule import calculate_early_stopping
 
         
 # ---------------------------------------------------------------- 1. Load data
-sample = 'wine'
-chosen_model = "random_forest"
-task = 'classification'
+sample = 'kdd'
+chosen_model = "iforest"
+task = 'anomaly'
 categorical = ["Pregnancies", "Glucose"]
 cv_folds = KFold(n_splits=5, shuffle=True, random_state=42)
 class_names = None
     
 
+X_train, y_train = None, None
 # ------------------------------ sample setups ------------------------
 def make(model, scale=True):
     steps = [("imputer", SimpleImputer(strategy="median"))]
@@ -102,6 +116,32 @@ if sample == 'wine':
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y
     )
+elif sample == 'kdd':
+    rng = np.random.default_rng(42)
+    FEATURES = ["temperature", "pressure", "vibration", "current"]
+     
+    def normal(n):
+        load = rng.normal(0, 1, n)                     # hidden machine load links the sensors
+        return np.column_stack([
+            60 + 5.0 * load + rng.normal(0, 2.0, n),
+            30 + 2.0 * load + rng.normal(0, 1.0, n),
+            2.0 + 0.3 * load + rng.normal(0, 0.2, n),
+            10 + 1.5 * load + rng.normal(0, 0.5, n)])
+     
+    def anomalies(n):
+        X = normal(n)
+        for row in X:                                  # push 2 random sensors far off
+            for j in rng.choice(4, 2, replace=False):
+                row[j] += rng.choice([-1, 1]) * rng.uniform(5, 8) * [5.4, 2.2, 0.36, 1.6][j]
+        return X
+     
+    df = pd.DataFrame(np.vstack([normal(1900), anomalies(100)]), columns=FEATURES).round(3)
+    df["is_anomaly"] = np.r_[np.zeros(1900), np.ones(100)].astype(int)
+    df = df.sample(frac=1, random_state=42).reset_index(drop=True)
+    df.to_csv("iforest_synthetic.csv", index=False)
+     
+    X, y = df[FEATURES], df["is_anomaly"]    
+    
     
 elif sample == 'diabetes':
     # ---------- diabetes --------------
@@ -228,17 +268,29 @@ setup = ["alpha", "learning_rate_init", "max_iter", "early_stopping",
                   "n_iter_no_change", "random_state", "verbose"]
 lin_hyper = ["fit_intercept", "positive", "copy_X", "n_jobs", "tol"]
 defaults = dict(max_iter=1000, alpha=1e-3, early_stopping=True, n_iter_no_change=20)
-f1_name = "f1" if y_train.nunique() == 2 else "f1_macro"
+f1_name = "f1" if y_train is not None and y_train.nunique() == 2  else "f1_macro"
 if chosen_model == 'mlp':
     stopping = calculate_early_stopping(X_train, y_train)
     
 CLASS_MODELS = {                                   # the only place the name is typed
     "mlp": lambda: MLPClassifier(hidden_layer_sizes=(32, 16), alpha=1e-3, max_iter=1000,
-                                 early_stopping=stopping, n_iter_no_change=20, random_state=42, verbose=True),
+                                 early_stopping=stopping, n_iter_no_change=20, random_state=42, verbose=False),
     "logistic_regression": lambda: LogisticRegression(max_iter=20000, tol=1e-3, random_state=42),
     "random_forest": lambda: RandomForestClassifier(n_estimators=300, oob_score=True,random_state=42, n_jobs=-1, max_depth=15),
     "sgd": lambda: SGDClassifier(loss="log_loss", alpha=1e-4, max_iter=2000, tol=1e-3, random_state=42),
 }
+
+ANOMALY_MODELS = {
+    "iforest": lambda: IsolationForest(
+            n_estimators=200,
+            max_samples="auto",
+            contamination=0.05,  # Expect ~5% anomalies
+            max_features=1.0,
+            n_jobs=-1,
+            random_state=42,
+        )
+}
+
 REG_MODELS = {
     "linear_regression": lambda: LinearRegression(),
     "ridge": lambda: Ridge(100.0),
@@ -277,6 +329,7 @@ assemble.register(MLPClassifier, "mlp")
 assemble.register(LogisticRegression, "logistic_regression")
 assemble.register(RandomForestClassifier, "random_forest", needs_preproc=False, uses_blob=True)
 assemble.register(SGDClassifier, "sgd")
+assemble.register(IsolationForest, "iforest", task='anomaly')
 
 assemble.register(LinearRegression, "linear_regression", task="regression")
 assemble.register(Ridge, 'ridge', task="regression")
@@ -307,7 +360,11 @@ if task == 'classification':
     no_class_factory = [k for k in MODEL_LIST if k not in CLASS_MODELS]
     if no_class_factory:                               # a model was registered but nobody told MODELS how to build it
         raise ValueError(f"registered classification models without a factory in MODELS: {no_class_factory}")
-    
+elif task == 'anomaly':
+    model = ANOMALY_MODELS[chosen_model]()
+    no_anom_factory = [k for k in MODEL_LIST if k not in ANOMALY_MODELS]
+    if no_anom_factory:                               # a model was registered but nobody told MODELS how to build it
+        raise ValueError(f"registered anomaly detection models without a factory in MODELS: {no_anom_factory}")
 else:
     model = REG_MODELS[chosen_model]()
     no_reg_factory = [k for k in MODEL_LIST if k not in REG_MODELS]
@@ -322,11 +379,14 @@ else:
 saved, imputer, scaler = assemble.load_model(X, y, like=model)
 if saved is not None:
     pipe = assemble.build_pipeline(saved, imputer, scaler)
-    assemble.update(pipe, X_train, y_train)
+    assemble.update(pipe, X_train if X_train is not None else X, y_train if y_train is not None else None)
 else:
     pipe = assemble.new_pipeline(model)
     # ----------------------------------- 4. fit ---------------------------
-    pipe.fit(X_train, y_train)
+    if sample != "kdd":
+        pipe.fit(X_train, y_train)
+    else:
+        pipe.fit(X)
     
 model_params = pipe.named_steps["model"].get_params()
 
@@ -336,7 +396,7 @@ model_params = pipe[-1].get_params()
 print(model_params)
 
 # ---------------------------------------------------------------- 5. Evaluate
-if task != 'regression':
+if task != 'regression' and task != "anomaly":
     y_pred = pipe.predict(X_test)
     proba = pipe.predict_proba(X_test)                  # keep ALL columns
     print("Test accuracy:", round(accuracy_score(y_test, y_pred), 4))
@@ -830,6 +890,7 @@ else:
     pass
     
 # save model:
+
 if saved is None:
     assemble.save_model(conn, X, y, best_model if best_model is not None else pipe)
 else:
@@ -917,7 +978,11 @@ if sample == 'progression' and task == 'regression':
     for i, p in enumerate(best.predict(new_patients), start=1):
         print(f"Patient {i}: predicted disease progression = {p:.1f}")
         
-
+if sample == 'kdd' and task == 'anomaly':
+    pred = (pipe.predict(X) == -1).astype(int)        # sklearn: -1 = anomaly
+    print(classification_report(y, pred, digits=3))
+    print("ROC AUC:", round(roc_auc_score(y, -pipe.score_samples(X)), 4))
+    
 if sample == 'diamond_cost' and task == 'regression':
     best = best if best is not None else pipe
     new_diamonds = pd.DataFrame([
@@ -929,6 +994,7 @@ if sample == 'diamond_cost' and task == 'regression':
         print(f"Diamond {i}: predicted price = ${p:,.0f}")
          
     
+
 
 
 from AbstractIntegratedModule import IntegratedPipeline
